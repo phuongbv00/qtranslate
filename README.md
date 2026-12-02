@@ -1,54 +1,55 @@
 # qTranslate
 
-App dịch trên thanh menu macOS: **bôi đen text ở bất kỳ app nào → nhấn ⌥T → popup hiện bản dịch ngay cạnh con trỏ** (stream dần).
+A macOS menu bar translator: **select text in any app → press ⌥T → the translation streams into a popup right next to the pointer.**
 
-- Dùng **API key của Claude** (mặc định `claude-haiku-5-5`: nhanh, rẻ; đổi sang Sonnet 5.5 / Opus 5.5 hoặc nhập model ID tuỳ ý).
-- Hoặc bất kỳ server **OpenAI-compatible** nào: OpenAI, OpenRouter, Ollama, LM Studio…
-- Tự nhận diện ngôn ngữ: text nước ngoài → Tiếng Việt, text tiếng Việt → English (đổi được trong Settings, hoặc chọn ngôn ngữ đích ngay trên popup).
-- Từ đơn → kèm phiên âm, từ loại, nghĩa và ví dụ.
-- API key lưu trong Keychain.
+- Works with a **Claude API key** (default `claude-haiku-5-5`: fast and cheap; switch to Sonnet 5.5 / Opus 5.5 or enter any model ID).
+- Or any **OpenAI-compatible** server: OpenAI, OpenRouter, Ollama, LM Studio…
+- Automatic language detection: foreign text → your language (Vietnamese by default), text already in your language → English. Change it in Settings, or pick a target language right in the popup.
+- Single words come with pronunciation, part of speech, meanings and examples.
+- Markdown in the translation is rendered; Copy keeps the raw Markdown.
+- API keys are stored in the macOS Keychain.
 
-## Yêu cầu
+## Requirements
 
-macOS 14+, Xcode 15+ (Swift 5.10+).
+macOS 14+, Xcode 15+ (Swift 5.10+). Liquid Glass styling on macOS 26+.
 
-## Build & cài
+## Build & install
 
 ```bash
-scripts/install.sh      # build + cài vào /Applications + mở app
+scripts/install.sh      # build, install to /Applications and launch
 ```
 
-Chỉ build (ra `build/qTranslate.app`, không cài): `scripts/build-app.sh`.
+Build only (outputs `build/qTranslate.app`, no install): `scripts/build-app.sh`.
 
-Lần đầu chạy:
-1. macOS hỏi quyền **Accessibility** → bật qTranslate trong System Settings → Privacy & Security → Accessibility (cần để đọc text đang bôi đen).
-2. Cửa sổ Settings mở ra → tab **Provider** → dán Claude API key (lấy ở console.anthropic.com) → **Kiểm tra kết nối**.
+On first launch:
+1. macOS asks for **Accessibility** access → enable qTranslate in System Settings → Privacy & Security → Accessibility (needed to read the selected text).
+2. Settings opens → **Provider** tab → paste your Claude API key (from console.anthropic.com) → **Test connection**.
 
-## Dùng
+## Usage
 
-| Thao tác | Cách |
+| Action | How |
 |---|---|
-| Dịch đoạn đang chọn | Bôi đen → **⌥T** (đổi trong Settings → Chung) |
-| Copy bản dịch | ⌘C trong popup hoặc nút copy |
-| Đổi ngôn ngữ đích cho lần dịch này | Menu "→ …" trên đầu popup |
-| Đóng popup | Esc hoặc click ra ngoài |
+| Translate the selection | Select text → **⌥T** (change in Settings → General) |
+| Copy the translation | ⌘C in the popup or the Copy button |
+| Change the target language for this translation | The "Source → Target" menu at the top of the popup |
+| Close the popup | Esc or click outside |
 
-## Ghi chú
+## Notes
 
-- `scripts/build-app.sh` tự ký bằng chứng chỉ "Apple Development" đầu tiên trong Keychain (hoặc `SIGN_IDENTITY=…`). Nhờ chữ ký ổn định, quyền Accessibility được giữ qua các lần build. Nếu máy không có chứng chỉ, app được ký ad-hoc: mỗi lần build lại phải gỡ qTranslate khỏi danh sách Accessibility (nút −) rồi cấp lại.
-- Với app không hỗ trợ Accessibility text (Chrome, Electron…), qTranslate gửi ⌘C rồi khôi phục clipboard cũ.
+- `scripts/build-app.sh` signs with the first "Apple Development" certificate in your Keychain (or `SIGN_IDENTITY=…`). A stable signature keeps the Accessibility permission across rebuilds. Without a certificate the app is signed ad-hoc, and after each rebuild you have to remove qTranslate from the Accessibility list (− button) and grant it again.
+- For apps that don't expose selected text via Accessibility (Chrome, Electron…), qTranslate sends ⌘C and then restores your previous clipboard.
 
-## Cấu trúc
+## Project layout
 
 ```
-Sources/qTranslateCore/   # provider Claude / OpenAI-compatible, SSE parser, prompt (có unit test)
-Sources/qTranslate/       # app: hotkey, đọc selection, popup, Settings
+Sources/qTranslateCore/   # Claude / OpenAI-compatible providers, SSE parser, prompts, Markdown renderer (unit tested)
+Sources/qTranslate/       # app: hotkey, selection reading, popup, Settings
 Tests/qTranslateTests/
-scripts/build-app.sh
+scripts/                  # build-app.sh, install.sh, make-icon.swift
 ```
 
-Chạy test: `swift test`.
+Run tests: `swift test`.
 
 ## License
 
-MIT — xem [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
