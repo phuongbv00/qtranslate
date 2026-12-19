@@ -1,6 +1,7 @@
 # Thiết kế tính năng "Live": dịch cuộc họp trực tiếp
 
-> Trạng thái: bản nháp thiết kế (v2) · 2026-12-19 · chưa có code.
+> Trạng thái: bản nháp thiết kế (v3) · 2026-12-19 · chưa có code.
+> v3: đổi STT mặc định sang Soniox, thêm khảo sát thị trường Việt Nam (§8).
 
 ## 0. Quyết định đã chốt
 
@@ -104,7 +105,7 @@ Sơ đồ đi theo ba tầng của repo:
 
 | Tầng | Nội dung |
 |---|---|
-| `crates/qtranslate-core/src/live/` | Không phụ thuộc Tauri. Gồm `stt/` (trait, Deepgram qua WebSocket, OpenAI-compatible dạng batch), `speakers.rs`, `transcript.rs`, `echo.rs`, `advisor.rs`, `summary.rs`, `pipeline.rs`, `vad.rs` (VAD năng lượng thuần Rust, chỉ dùng cho STT batch). |
+| `crates/qtranslate-core/src/live/` | Không phụ thuộc Tauri. Gồm `stt/` (trait; Soniox và Deepgram qua WebSocket; OpenAI-compatible dạng batch), `speakers.rs`, `transcript.rs`, `echo.rs`, `advisor.rs`, `summary.rs`, `pipeline.rs`, `vad.rs` (VAD năng lượng thuần Rust, chỉ dùng cho STT batch). |
 | `src-tauri/src/features/live/` | `LiveFeature: Feature`, `capture/{macos,windows,linux}.rs`, state, cửa sổ, lệnh `live_*`, sự kiện `live://…`. |
 | Không có crate native mới | Theo D1. Sau này nếu thêm STT trên máy thì mới tạo `crates/qtranslate-speech`. |
 
@@ -141,11 +142,13 @@ pub enum SttEvent {
 
 | Provider | Vai trò | Lý do |
 |---|---|---|
-| **Deepgram, streaming qua WebSocket** | **Mặc định đề xuất** | Một kết nối có đủ ba thứ cần cho họp nhóm: partial (interim results), endpointing, và **diarization khi streaming** (mỗi từ có `speaker`). Có tiếng Việt và tiếng Anh. Đã xem trên docs ngày 2026-12-19, nhưng cần spike để xác nhận chất lượng tiếng Việt và diarization tiếng Việt. |
+| **Soniox, real-time qua WebSocket** (`stt-rt-v6`) | **Mặc định đề xuất** | Theo trang giá và docs của Soniox (đọc ngày 2026-12-19): **$0.12/giờ, đã gồm diarization**; có tiếng Việt; tách được tới 15 người mỗi phiên; mỗi token có `speaker` và `language`; có `language_hints` cho cuộc họp Việt–Anh nói lẫn. Soniox không lưu audio của phiên real-time. Giới hạn: một phiên dài tối đa 300 phút, nên họp dài hơn phải mở phiên mới (dùng cơ chế `epoch` ở §3.3). Docs cũng nói nhãn người nói "có thể đổi rồi mới ổn định", nên UI phải cho phép một lượt nói đổi người (cơ chế `revision`). |
+| Deepgram, streaming qua WebSocket (Nova-3) | Phương án thay thế | Có tiếng Việt và diarization khi streaming, nhưng diarization tính thêm tiền: khoảng $0.41/giờ cho mỗi phía, gấp khoảng 3 lần Soniox. Không thấy nói tới code-switching có tiếng Việt. |
 | OpenAI-compatible `POST {base}/audio/transcriptions` | Dự phòng, khi người dùng đã có key OpenAI hoặc server tương thích | Dạng batch theo từng đoạn, cần VAD cục bộ (`vad.rs`). **Mỗi request không biết người nói của các request trước**, nên trong mỗi phía chỉ có một "người" ⇒ không đủ cho họp nhóm. Chỉ hợp với 1-1 online. UI ghi rõ điều này. |
 | Provider streaming khác | Sau này | Thêm bằng cùng trait. |
 
-- **Mỗi phía một phiên.** Mỗi phía một WebSocket, nên đặt được **ngôn ngữ riêng cho từng phía** (ví dụ phòng nói tiếng Việt, đối tác online nói tiếng Anh). Đây là cách chắc chắn nhất cho cuộc họp song ngữ. Chế độ tự nhận ngôn ngữ / code-switching chỉ dùng nếu spike cho thấy dùng được với tiếng Việt.
+- **Mỗi phía một phiên.** Mỗi phía một WebSocket, nên đặt được **gợi ý ngôn ngữ riêng cho từng phía** (ví dụ phòng `["vi","en"]`, đối tác `["ja"]`). Kiểu nói tiếng Việt chen thuật ngữ tiếng Anh rất phổ biến ở các công ty IT Việt Nam, nên mặc định dùng `language_hints = [primary, "en"]`. Spike phải xác nhận Soniox xử lý được kiểu nói lẫn này.
+- **Không dùng dịch có sẵn của Soniox để làm bản dịch chính.** Soniox có dịch real-time, nhưng theo D2, bản dịch do Claude làm vì Claude có ngữ cảnh cuộc họp, tên người nói và ghi chú. Bản dịch của Soniox có thể dùng làm phụ đề nháp siêu nhanh (để sau, tính thêm tiền token).
 - **Keyterms**: tên người dự và thuật ngữ trong "Ghi chú cuộc họp" được gửi cho STT để nhận đúng tên riêng.
 - **Bền bỉ**:
   - gửi keep-alive khi im lặng;
@@ -153,7 +156,7 @@ pub enum SttEvent {
   - giữ khoảng 5 s audio trong ring buffer để gửi lại khi kết nối lại;
   - phát `Reconnected { epoch }`.
 - **Proxy**: `reqwest` đã dùng system proxy, còn WebSocket (`tokio-tungstenite` + rustls) cần tự đọc cấu hình proxy (HTTP CONNECT). Phải xử lý ngay từ đầu, vì nhiều mạng công ty bắt buộc dùng proxy.
-- Khoá API lưu trong keychain ở tài khoản `deepgram-api-key` (hoặc `stt-openai-api-key`), theo cách `secrets` đang làm.
+- Khoá API lưu trong keychain ở tài khoản `soniox-api-key` (hoặc `deepgram-api-key`, `stt-openai-api-key`), theo cách `secrets` đang làm. Soniox nhận key qua header `Authorization: Bearer` khi mở WebSocket. Không gửi key trong message cấu hình: cách đó bị bỏ từ 2027-01-15.
 
 ### 3.3 Phát hiện người nói cho họp nhóm
 
@@ -267,7 +270,7 @@ pub struct LiveSettings {
     pub hotkey: String,                     // "Alt+KeyL"
     pub scenario: Scenario,                 // Online | InPerson | ListenOnly
     pub mic_device: Option<String>,
-    pub stt: SttSettings,                   // Deepgram { model } | OpenAICompatible { base_url, model }
+    pub stt: SttSettings,                   // Soniox { model } | Deepgram { model } | OpenAICompatible { base_url, model }
     pub room_language: SttLanguageSetting,  // Auto | "vi" | "en" | …
     pub remote_language: SttLanguageSetting,
     pub diarization: bool,                  // true
@@ -304,65 +307,47 @@ Provider dịch dùng chung tab **Provider** hiện có (mặc định Claude).
 
 ### 3.10 Chi phí ước tính
 
-Giá lấy ngày 2026-12-19 từ deepgram.com/pricing và developers.openai.com/api/docs/pricing; giá Claude lấy từ docs Claude.
+Giá lấy ngày 2026-12-19 từ trang giá của Soniox, Deepgram và OpenAI. Đây là giá niêm yết, cần đo lại bằng hoá đơn thật trong spike.
 
-**Giá Deepgram streaming (pay-as-you-go):**
-- Giá tính theo giây audio thực gửi lên. **Mỗi phía là một luồng, nên tính tiền riêng.**
-- Giá Nova-3 đang là *giá khuyến mãi*. Trang không ghi ngày hết hạn, nên bảng dưới có thêm cột giá gốc.
+**STT, mỗi phía là một luồng nên tính tiền riêng:**
 
-| Hạng mục | $/phút (KM) | $/phút (gốc) |
+| Provider | Một phía, có diarization | Ghi chú |
 |---|---|---|
-| Nova-3 một ngôn ngữ | 0.0048 | 0.0077 |
-| Nova-3 đa ngôn ngữ | 0.0058 | 0.0092 |
-| + Diarization (streaming tính thêm) | 0.0020 | |
-| + Keyterm (tên người dự, thuật ngữ) | 0.0013 | |
+| **Soniox real-time** | **$0.12/giờ** | Diarization và nhận diện ngôn ngữ đã gồm trong giá. Giá quy ra từ token: audio $2/1M token, text ra $4/1M token. Gửi thêm context (tên người dự, thuật ngữ) tốn thêm một chút token text. |
+| Deepgram Nova-3 streaming | ≈ $0.41/giờ (giá khuyến mãi) · ≈ $0.58/giờ (giá gốc) | $0.0048 + diarization $0.0020/phút; keyterm thêm $0.0013/phút. Giá Nova-3 đang là khuyến mãi, không rõ ngày hết hạn. |
+| OpenAI `gpt-4o-mini-transcribe` / `gpt-4o-transcribe(-diarize)` | $0.18 / $0.36 mỗi giờ (batch) | Không giữ được danh tính người nói giữa các request, nên không dùng cho họp nhóm. Bản realtime ($0.017/phút ≈ $1.02/giờ) không có diarization. |
+| FPT.AI / VNPT SmartVoice / Viettel AI | ≈ 600–700 đ/phút, tức khoảng $1.4–1.7/giờ | Bán theo gói tháng hoặc gói phút; VNPT có streaming trong gói. Docs không xác nhận có diarization. Đắt hơn Soniox khoảng 12 lần. |
 
-Như vậy **một phía có diarization tốn khoảng $0.41/giờ**: $0.0068/phút theo giá khuyến mãi, $0.0097/phút theo giá gốc, tức khoảng $0.58/giờ. Thêm keyterm thì khoảng $0.49/giờ.
+**Một giờ họp, dùng Soniox:**
 
-**STT cho một buổi họp 1 giờ:**
-
-| Kịch bản | Cách tính | Giá KM | Giá gốc |
+| Kịch bản | STT | Claude | Tổng |
 |---|---|---|---|
-| Họp nhóm online / lai | Phía online gửi cả giờ; phía phòng chỉ gửi khi có tiếng (giả định khoảng 30% thời gian); cả hai phía có diarization | ≈ $0.53 | ≈ $0.76 |
-| Như trên, mic gửi liên tục, có keyterm | 2 × (0.0048 + 0.002 + 0.0013) × 60 | ≈ $0.97 | ≈ $1.32 |
-| Họp nhóm trực tiếp (chỉ mic) | 1 phía, có diarization | ≈ $0.41 | ≈ $0.58 |
-| 1-1 online | Không cần diarization: mỗi phía chỉ có 1 người | ≈ $0.37 | ≈ $0.60 |
+| Họp nhóm online / lai (2 phía) | ≈ $0.16–0.24 (phía phòng chỉ gửi khi có tiếng) | ≈ $0.15–0.30 | **≈ $0.3–0.55** |
+| Họp nhóm trực tiếp (1 phía) | ≈ $0.12 | ≈ $0.15–0.30 | **≈ $0.3–0.4** |
+| 1-1 online | ≈ $0.16–0.24 | ≈ $0.06–0.25 | **≈ $0.2–0.5** |
 
-**Phần Claude cho một buổi họp 1 giờ** (≈ $0.15–0.30):
-
-Giả định: khoảng 9.000 từ, khoảng 400 lượt nói; Haiku 5.5 giá $0.10 / $0.50 mỗi MTok, đọc cache $0.01, ghi cache $0.125.
+**Phần Claude** (giả định khoảng 9.000 từ và 400 lượt nói mỗi giờ):
 
 | Phần | Ước tính |
 |---|---|
-| Dịch | Mỗi lượt đọc khoảng 10k token lịch sử từ cache, ghi khoảng 100 token mới, sinh khoảng 40 token, tức khoảng $0.00013 mỗi lượt. Cả giờ khoảng **$0.05**. |
-| SpeakerAdvisor | Khoảng 120 lần mỗi giờ, phần lớn đọc từ cache: khoảng **$0.01–0.03** |
-| Tóm tắt bằng Opus 5.5 ($4 / $20) | Khoảng 15k token transcript vào, vài nghìn token ra (cả thinking): khoảng **$0.10–0.20** |
+| Dịch bằng Haiku 5.5 ($0.10 / $0.50 mỗi MTok, đọc cache $0.01) | Mỗi lượt đọc lịch sử từ cache và sinh khoảng 40 token: **≈ $0.05/giờ** |
+| SpeakerAdvisor | **≈ $0.01–0.03/giờ** |
+| Tóm tắt bằng Opus 5.5 ($4 / $20) | Khoảng 15k token vào, vài nghìn token ra: **≈ $0.10–0.20/buổi** |
 
 Tiếng Việt có thể tốn nhiều token hơn tiếng Anh, nên các con số này cần đo lại trong spike.
 
-**Tổng: khoảng $0.7–1.2 cho một giờ họp nhóm online.** Gói $200 credit miễn phí của Deepgram dùng được khoảng 375 giờ họp hai phía theo giá khuyến mãi.
+Để so sánh, các app thương mại thường bán gói tháng: NoteMeeting từ khoảng $8/tháng (xem §8). Với mô hình BYOK của qTranslate (người dùng dùng key của chính mình), 20 giờ họp mỗi tháng tốn khoảng **$6–11**.
 
-**So sánh: OpenAI dạng batch** (mỗi đoạn một request, chỉ trả tiền phần có tiếng nhờ VAD cục bộ):
-
-| Model | Giá | Ghi chú |
-|---|---|---|
-| `gpt-4o-mini-transcribe` | $0.003/phút (≈ $0.18/giờ mỗi phía) | |
-| `gpt-4o-transcribe` | $0.006/phút | |
-| `gpt-4o-transcribe-diarize` | $0.006/phút | Có diarization, nhưng **số người nói không giữ được giữa các request**, nên vẫn không giải quyết họp nhóm khi gửi theo từng đoạn ngắn |
-| Realtime (`gpt-live-transcribe`) | $0.017/phút | Đắt gấp khoảng 2,5 lần Deepgram mà không có diarization |
-
-**Cách giảm chi phí** (đã có trong thiết kế):
-- phía phòng chỉ gửi audio khi VAD thấy tiếng nói (cần xác nhận trong spike rằng ngắt quãng không làm diarization kém đi);
-- kịch bản 1-1 tắt diarization;
-- chỉ bật keyterm khi có danh sách người dự hoặc thuật ngữ;
-- cố định ngôn ngữ từng phía để dùng giá một ngôn ngữ;
-- dùng nhiều thì chuyển sang gói Growth của Deepgram (rẻ hơn khoảng 12–20%).
+**Cách giảm chi phí:**
+- phía phòng chỉ gửi audio khi VAD thấy tiếng nói; Soniox ngắt phiên nếu không có audio quá 20 s, nên cần gửi keep-alive (spike cần kiểm tra ngắt quãng có làm diarization kém đi không);
+- chỉ gửi context khi có danh sách người dự hoặc thuật ngữ;
+- tóm tắt có thể dùng Sonnet 5.5 thay Opus.
 
 ## 4. Thay đổi trong repo
 
 | Ở đâu | Việc |
 |---|---|
-| `crates/qtranslate-core/src/live/` | `stt/{mod,deepgram,openai}.rs`, `vad.rs`, `speakers.rs`, `transcript.rs`, `echo.rs`, `advisor.rs`, `summary.rs`, `pipeline.rs` |
+| `crates/qtranslate-core/src/live/` | `stt/{mod,soniox,deepgram,openai}.rs`, `vad.rs`, `speakers.rs`, `transcript.rs`, `echo.rs`, `advisor.rs`, `summary.rs`, `pipeline.rs` |
 | `crates/qtranslate-core/src/llm/` | `ChatRequest.cache` → `cache_control` trong `claude.rs`; structured output (`output_config.format`) cho advisor |
 | `crates/qtranslate-core/src/translate/prompt.rs` | Prompt `Live` có tên người nói, người dự, ghi chú cuộc họp; thêm prompt cho advisor và tóm tắt |
 | `src-tauri/src/features/live/` | `mod.rs`, `capture/{mod,macos,windows,linux}.rs`, `window.rs`, `commands.rs` |
@@ -381,7 +366,7 @@ Tiếng Việt có thể tốn nhiều token hơn tiếng Anh, nên các con s�
   - Cửa sổ ngữ cảnh append-only và việc mở cửa sổ mới.
   - Parse JSON của advisor, và bỏ qua đề xuất không hợp lệ (speaker không tồn tại).
   - `pipeline` đầu cuối với `FakeStt` (kịch bản 3 người, có kết nối lại) và `FakeProvider`.
-- **Deepgram**: test với một server WebSocket cục bộ (`tokio-tungstenite`) phát lại các JSON mẫu (interim, final có speaker, utterance end, đóng kết nối). **OpenAI-compatible**: `wiremock` (multipart, 401, 429).
+- **Soniox và Deepgram**: test với một server WebSocket cục bộ (`tokio-tungstenite`) phát lại các JSON mẫu (interim, final có speaker, utterance end, đóng kết nối). **OpenAI-compatible**: `wiremock` (multipart, 401, 429).
 - **Claude**: hình dạng request (có `cache_control`, có `output_config.format` cho advisor), theo kiểu test hiện có trong `claude.rs`.
 - **Thủ công / spike**: `--live-file` trên vài bản ghi tự thu, có giấy phép rõ ràng: 1-1 Việt–Anh, nhóm 4 người tiếng Việt, nhóm lai 3+2. Ghi lại DER thô, độ trễ và chi phí.
 - CI giữ nguyên: `npm run build`, clippy `-D warnings`, `cargo test --workspace`.
@@ -390,8 +375,8 @@ Tiếng Việt có thể tốn nhiều token hơn tiếng Anh, nên các con s�
 
 | Giai đoạn | Nội dung | Kết quả |
 |---|---|---|
-| **Spike** (vài ngày) | Deepgram streaming với tiếng Việt và Anh: độ chính xác, diarization trên bản ghi nhóm, độ trễ, chi phí, đi qua proxy. ScreenCaptureKit audio, WASAPI loopback. | Chốt provider STT và cấu hình mặc định |
-| **P0** | Thu 2 phía (macOS, Windows). Deepgram streaming. Lớp 1 + 2 + 4 (phía, diarization của provider, sửa tay). Dịch bằng Claude có cache và tên người nói. Cửa sổ chat nhóm. Phím tắt, tray, `--live-file`. | Dịch live được cả họp nhóm online, lai và trực tiếp |
+| **Spike** (vài ngày) | So Soniox với Deepgram trên cùng các bản ghi: tiếng Việt, Việt–Anh nói lẫn, Việt–Nhật; diarization trên bản ghi nhóm; độ trễ, chi phí, đi qua proxy. ScreenCaptureKit audio, WASAPI loopback. | Chốt provider STT và cấu hình mặc định |
+| **P0** | Thu 2 phía (macOS, Windows). Soniox real-time (Deepgram làm phương án thay thế). Lớp 1 + 2 + 4 (phía, diarization của provider, sửa tay). Dịch bằng Claude có cache và tên người nói. Cửa sổ chat nhóm. Phím tắt, tray, `--live-file`. | Dịch live được cả họp nhóm online, lai và trực tiếp |
 | **P1** | Lớp 3 (Claude gợi ý tên, gộp, sửa nhãn), người dự và ghi chú, chống tiếng vọng, tóm tắt cuộc họp, overlay phụ đề, export | Biên bản dùng được ngay sau buổi họp |
 | **P2** | Linux, process tap theo ứng dụng, lưu lịch sử, OpenAI-compatible batch, STT và embedding trên máy (chế độ không cần mạng) | Hoàn thiện |
 
@@ -404,6 +389,39 @@ Tiếng Việt có thể tốn nhiều token hơn tiếng Anh, nên các con s�
 5. **Chi phí STT** cho cuộc họp dài với 2 phía. Cần con số thực từ spike.
 6. **Ghi âm và xin phép**: app chỉ nhắc người dùng; trách nhiệm xin phép thuộc về người dùng.
 7. **Câu hỏi cho chủ dự án**:
-   - (a) Đồng ý chọn **Deepgram** làm STT mặc định không? Hay có provider nào khác đang dùng, hoặc đã có key?
+   - (a) Đồng ý chọn **Soniox** làm STT mặc định (Deepgram làm phương án thay thế) không?
    - (b) Gợi ý tên của Claude: mặc định hỏi lại người dùng (an toàn) hay tự áp dụng khi chắc chắn?
    - (c) Có cần lưu lịch sử transcript ngay ở P0 không?
+
+## 8. Khảo sát giải pháp tương tự cho người dùng Việt Nam (2026-12-19)
+
+Nguồn chủ yếu là trang của chính các nhà cung cấp và blog tổng hợp, nên các con số đều là tự công bố.
+
+| Sản phẩm | Cách hoạt động | Điểm đáng chú ý |
+|---|---|---|
+| **Soniox App** | App phiên âm real-time, không bot, không plugin | Có tiếng Việt, nhận diện người nói, tự nhận ngôn ngữ kể cả khi chuyển ngôn ngữ giữa câu, dịch sang 60+ ngôn ngữ, tóm tắt. Đây là đối thủ gần nhất, và cũng là engine STT được đề xuất ở §3.2. |
+| **NoteMeeting** | Extension Chrome cho Meet / Zoom / Teams, "ưu tiên tiếng Việt" | Dịch giọng nói hai chiều Việt–Anh, **đọc bản dịch bằng TTS** (tự công bố dưới 2 s), tự công bố WER 5,4% với giọng vùng miền, gói từ khoảng $8/tháng |
+| **Mantis Tech: AI Meeting Notes** (xhuman.vn) | Ghi âm, phiên âm, phân vai người nói, xuất biên bản | Biên bản tiếng Việt trong khoảng 3 phút; **có bản self-host** cho doanh nghiệp |
+| **Doraverse** | Họp Việt–Nhật | Ngách các team outsourcing làm cho khách Nhật |
+| Tactiq, JotMe, AI Live Translator, Transync | Extension hoặc overlay phụ đề dịch cho Meet / Zoom / Teams | Hiển thị phụ đề dịch (Anh → Việt). JotMe gắn tên người nói. |
+| Lark Minutes, Zoom AI Companion, Teams Copilot | Tính năng có sẵn trong nền tảng họp | Có biên bản và tóm tắt tiếng Việt (một nguồn nói Lark phải sửa lại tay), nhưng **chỉ dùng được trong nền tảng đó**. Theo kết quả tìm kiếm (chưa đối chiếu trang chính thức), Teams Interpreter và Zoom voice translation chưa có tiếng Việt. |
+| Fireflies, Notta, HappyScribe, Plaud (máy ghi âm) | Bot họp, app, hoặc thiết bị phần cứng | Có tiếng Việt ở các mức khác nhau. Plaud phục vụ họp trực tiếp. |
+| FPT.AI, VNPT SmartVoice, Viettel AI | API STT trong nước | Mạnh về giọng vùng miền (theo quảng cáo), nhưng giá khoảng 600–700 đ/phút và chưa thấy diarization trong docs |
+
+**Bài học cho qTranslate:**
+1. **"Không bot" là điểm bán.** qTranslate thu âm thanh ngay trên máy, nên chạy được với mọi ứng dụng họp và cả họp trực tiếp, không phụ thuộc nền tảng. UI và README nên nói rõ điều này.
+2. **Mặc định họp hai chiều Việt–Anh**, kèm preset **Việt–Nhật** (và Việt–Hàn) cho các team outsourcing. `TranslationTarget::Auto` đã xử lý được hai chiều; cần thêm preset cặp ngôn ngữ và `language_hints` tương ứng cho STT.
+3. **Nói lẫn Việt–Anh** (thuật ngữ IT chen vào câu tiếng Việt) là chuyện bình thường. STT phải chịu được, và prompt dịch phải giữ nguyên thuật ngữ. Đây là tiêu chí số 1 khi spike.
+4. **Biên bản theo mẫu doanh nghiệp Việt Nam**: tóm tắt (§3.5) nên có mẫu "Biên bản họp" gồm thời gian, thành phần tham dự, nội dung, kết luận, phân công, hạn chót. Có thể xuất ra .docx (P2).
+5. **Phân vai và tên người nói** là tính năng ai cũng quảng cáo. Danh sách người dự + gợi ý tên của Claude (§3.3) là đúng hướng.
+6. **Riêng tư cho doanh nghiệp.** Có sản phẩm phải làm bản self-host. Câu trả lời của qTranslate: dùng key của chính người dùng (BYOK), không có server trung gian, không lưu audio, Soniox không giữ dữ liệu phiên real-time. Sau này có thể thêm chế độ không cần mạng (P2).
+7. **Đọc bản dịch bằng giọng nói** (NoteMeeting có) đang ngoài phạm vi, nhưng đáng xem xét sau P1 cho trường hợp người dùng không muốn vừa nghe vừa đọc.
+8. **Giá**: đối thủ bán gói tháng, còn qTranslate BYOK tốn khoảng $0.3–0.55 mỗi giờ họp nhóm. Settings nên hiện ước tính chi phí của buổi họp.
+
+Nguồn đã tham khảo:
+- [Soniox pricing](https://soniox.com/pricing), [Soniox docs](https://docs.soniox.com/), [Soniox Vietnamese meeting transcription](https://soniox.com/soniox-app/use-cases/vietnamese-meeting-transcription)
+- [Deepgram pricing](https://deepgram.com/pricing), [OpenAI pricing](https://developers.openai.com/api/docs/pricing)
+- [FPT.AI STT pricing](https://docs.fpt.ai/docs/vi/speech/documentation/stt-pricing/), [VNPT SmartVoice pricing](https://vnptai.io/smartvoice/en/service-packages?service=speech-to-text), [Viettel AI price list](https://viettel-idc.com.vn/index.php/tin-tuc/tin-cong-nghe/bang-gia-dich-vu-viettel-ai-text-to-speech-speech-to-text-viettel-ai-61.html)
+- [NoteMeeting](https://notemeeting.com/en), [Doraverse](https://doraverse.com/usecase/japan-vietnam), [Tactiq](https://tactiq.io/translate/vietnamese-translate), [JotMe](https://www.jotme.io/vi/tool/ai-meeting-notes/vietnamese)
+- [Top AI ghi biên bản tiếng Việt (SEONGON)](https://seongon.com/blog/ai/ai-ghi-bien-ban-cuoc-hop.html), [Lark AI Meeting Note (Vinagroup)](https://vinagroup.com.vn/kien-thuc-lark-suite/ai-meeting-note-lark-suite.html), [Vinalink](https://vinalink.vn/cam-nang-ai/cong-cu-ai-ghi-chu-va-tom-tat-cuoc-hop.html)
+- [Teams Interpreter](https://support.microsoft.com/en-us/topic/c7efe2bb-535d-42ab-a5c4-d2d91619b46d), [Zoom voice translation](https://www.zoom.com/en/blog/voice-translation-zoom/)
