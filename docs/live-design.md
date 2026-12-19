@@ -13,7 +13,7 @@ Hệ quả, áp dụng cho mọi quyết định bên dưới:
 1. **Tốc độ trước.** P0 dùng dịch vụ cloud có sẵn và chưa tự host gì cả.
 2. **Lõi thuộc về mình.** Pipeline, mô hình dữ liệu, tách người nói, prompt và bộ đánh giá nằm trong `qtranslate-core`. Không dùng SDK hay tính năng chỉ một vendor có.
 3. **Chuẩn mở ở mọi biên**: OpenAI Realtime transcription, WebSocket kiểu Deepgram, OpenAI-compatible chat (kèm Claude Messages). Vendor nào cũng chỉ là một adapter, và đổi vendor là đổi cấu hình endpoint.
-4. **Quyết định bằng số đo.** Chọn hay bỏ một vendor, hay chuyển sang tự host, đều dựa trên `--live-eval` chạy trên dữ liệu thật.
+4. **Quyết định bằng số đo.** Chọn hay bỏ một vendor, hay chuyển sang tự host, đều dựa trên `--live-eval` chạy trên dữ liệu thật. Dữ liệu là **golden set** các cuộc họp thật, có nhãn, theo đặc tả ở [`live-golden-set.md`](live-golden-set.md).
 5. **Lối thoát luôn mở.** Mỗi thành phần cloud phải có ít nhất một phương án tự host nói cùng giao thức (§9). Thành phần nào không có thì chỉ được làm tuỳ chọn, không được làm tuyến chính.
 
 ## 0. Quyết định đã chốt
