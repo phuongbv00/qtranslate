@@ -258,7 +258,7 @@ Cửa sổ gọi `live_state()` rồi lắng nghe sự kiện. Backend giữ to�
 - **Chi phí** có hai phần: STT tính theo phút audio, nhân với số phía, và Claude tính theo token.
   - Số phía: "Họp online" dùng 2 phiên. Phía `Room` chỉ gửi khi VAD năng lượng thấy có tiếng; im lặng chỉ có keep-alive.
   - Claude: nhờ cache, mỗi lượt chủ yếu tốn token của chính lượt đó.
-  - Spike cần đo chi phí thực của một giờ họp nhóm. App hiện ước tính chi phí trong Settings.
+  - Spike cần đo chi phí thực của một giờ họp nhóm. App hiện ước tính chi phí trong Settings. Con số ước tính ở §3.10.
 
 ### 3.8 Settings (`FeatureSettings.live`, `#[serde(default)]`)
 
@@ -301,6 +301,62 @@ Provider dịch dùng chung tab **Provider** hiện có (mặc định Claude).
   - export chỉ diễn ra khi người dùng bấm.
   
   README cần một mục giải thích rõ luồng dữ liệu.
+
+### 3.10 Chi phí ước tính
+
+Giá lấy ngày 2026-12-19 từ deepgram.com/pricing và developers.openai.com/api/docs/pricing; giá Claude lấy từ docs Claude.
+
+**Giá Deepgram streaming (pay-as-you-go):**
+- Giá tính theo giây audio thực gửi lên. **Mỗi phía là một luồng, nên tính tiền riêng.**
+- Giá Nova-3 đang là *giá khuyến mãi*. Trang không ghi ngày hết hạn, nên bảng dưới có thêm cột giá gốc.
+
+| Hạng mục | $/phút (KM) | $/phút (gốc) |
+|---|---|---|
+| Nova-3 một ngôn ngữ | 0.0048 | 0.0077 |
+| Nova-3 đa ngôn ngữ | 0.0058 | 0.0092 |
+| + Diarization (streaming tính thêm) | 0.0020 | |
+| + Keyterm (tên người dự, thuật ngữ) | 0.0013 | |
+
+Như vậy **một phía có diarization tốn khoảng $0.41/giờ**: $0.0068/phút theo giá khuyến mãi, $0.0097/phút theo giá gốc, tức khoảng $0.58/giờ. Thêm keyterm thì khoảng $0.49/giờ.
+
+**STT cho một buổi họp 1 giờ:**
+
+| Kịch bản | Cách tính | Giá KM | Giá gốc |
+|---|---|---|---|
+| Họp nhóm online / lai | Phía online gửi cả giờ; phía phòng chỉ gửi khi có tiếng (giả định khoảng 30% thời gian); cả hai phía có diarization | ≈ $0.53 | ≈ $0.76 |
+| Như trên, mic gửi liên tục, có keyterm | 2 × (0.0048 + 0.002 + 0.0013) × 60 | ≈ $0.97 | ≈ $1.32 |
+| Họp nhóm trực tiếp (chỉ mic) | 1 phía, có diarization | ≈ $0.41 | ≈ $0.58 |
+| 1-1 online | Không cần diarization: mỗi phía chỉ có 1 người | ≈ $0.37 | ≈ $0.60 |
+
+**Phần Claude cho một buổi họp 1 giờ** (≈ $0.15–0.30):
+
+Giả định: khoảng 9.000 từ, khoảng 400 lượt nói; Haiku 5.5 giá $0.10 / $0.50 mỗi MTok, đọc cache $0.01, ghi cache $0.125.
+
+| Phần | Ước tính |
+|---|---|
+| Dịch | Mỗi lượt đọc khoảng 10k token lịch sử từ cache, ghi khoảng 100 token mới, sinh khoảng 40 token, tức khoảng $0.00013 mỗi lượt. Cả giờ khoảng **$0.05**. |
+| SpeakerAdvisor | Khoảng 120 lần mỗi giờ, phần lớn đọc từ cache: khoảng **$0.01–0.03** |
+| Tóm tắt bằng Opus 5.5 ($4 / $20) | Khoảng 15k token transcript vào, vài nghìn token ra (cả thinking): khoảng **$0.10–0.20** |
+
+Tiếng Việt có thể tốn nhiều token hơn tiếng Anh, nên các con số này cần đo lại trong spike.
+
+**Tổng: khoảng $0.7–1.2 cho một giờ họp nhóm online.** Gói $200 credit miễn phí của Deepgram dùng được khoảng 375 giờ họp hai phía theo giá khuyến mãi.
+
+**So sánh: OpenAI dạng batch** (mỗi đoạn một request, chỉ trả tiền phần có tiếng nhờ VAD cục bộ):
+
+| Model | Giá | Ghi chú |
+|---|---|---|
+| `gpt-4o-mini-transcribe` | $0.003/phút (≈ $0.18/giờ mỗi phía) | |
+| `gpt-4o-transcribe` | $0.006/phút | |
+| `gpt-4o-transcribe-diarize` | $0.006/phút | Có diarization, nhưng **số người nói không giữ được giữa các request**, nên vẫn không giải quyết họp nhóm khi gửi theo từng đoạn ngắn |
+| Realtime (`gpt-live-transcribe`) | $0.017/phút | Đắt gấp khoảng 2,5 lần Deepgram mà không có diarization |
+
+**Cách giảm chi phí** (đã có trong thiết kế):
+- phía phòng chỉ gửi audio khi VAD thấy tiếng nói (cần xác nhận trong spike rằng ngắt quãng không làm diarization kém đi);
+- kịch bản 1-1 tắt diarization;
+- chỉ bật keyterm khi có danh sách người dự hoặc thuật ngữ;
+- cố định ngôn ngữ từng phía để dùng giá một ngôn ngữ;
+- dùng nhiều thì chuyển sang gói Growth của Deepgram (rẻ hơn khoảng 12–20%).
 
 ## 4. Thay đổi trong repo
 
