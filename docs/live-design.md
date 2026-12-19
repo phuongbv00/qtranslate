@@ -3,6 +3,7 @@
 > Trạng thái: bản nháp thiết kế (v3) · 2026-12-19 · chưa có code.
 > v3: đổi STT mặc định sang Soniox, thêm khảo sát thị trường Việt Nam (§8).
 > v4: cặp ngôn ngữ chính là **Nhật → Việt** (D4, §3.4a).
+> v6: settings và endpoint **cô lập theo từng tính năng**; API key nằm trong registry dùng chung (§3.11).
 > v5: **không vendor lock-in**, đích cuối là self-hosted (D5, §3.0, §9). STT nói chuyện qua giao thức mở; Soniox, Deepgram… chỉ là adapter.
 
 ## Nguyên tắc định hướng
@@ -151,7 +152,7 @@ Sơ đồ đi theo ba tầng của repo:
    - bản dịch, để người chấm (BrSE) đánh giá.
    
    Cùng một bộ chạy được với Soniox, Deepgram, vLLM, WhisperLiveKit hay Claude so với Qwen. Test tự động dùng server giả cho từng giao thức (conformance tests), nên một adapter mới phải qua cùng một bộ kiểm tra.
-5. **Profile endpoint.** Mỗi chức năng (STT, LLM dịch, LLM tóm tắt) chọn một *profile* gồm giao thức, base URL, model, key trong keychain (tuỳ chọn, vì server nội bộ có thể không cần key) và cách đi qua proxy. Ví dụ: `Claude cloud`, `Soniox cloud`, `GPU server công ty (vLLM)`, `Máy này (localhost)`.
+5. **Endpoint theo từng vai trò.** Mỗi vai trò của Live (STT, LLM dịch, LLM advisor, LLM tóm tắt) có một endpoint riêng: giao thức, base URL, model, tham chiếu tới một credential trong registry (tuỳ chọn, vì server nội bộ có thể không cần key) và cách đi qua proxy. Endpoint **thuộc về tính năng**, không dùng chung với tính năng khác (§3.11).
 
 ### 3.1 Thu âm: kênh = **phía**, không phải người
 
@@ -200,7 +201,7 @@ pub enum SttEvent {
   - giữ khoảng 5 s audio trong ring buffer để gửi lại khi kết nối lại;
   - phát `Reconnected { epoch }`.
 - **Proxy**: `reqwest` đã dùng system proxy, còn WebSocket (`tokio-tungstenite` + rustls) cần tự đọc cấu hình proxy (HTTP CONNECT). Phải xử lý ngay từ đầu, vì nhiều mạng công ty bắt buộc dùng proxy.
-- Khoá API lưu trong keychain ở tài khoản `soniox-api-key` (hoặc `deepgram-api-key`, `stt-openai-api-key`), theo cách `secrets` đang làm. Soniox nhận key qua header `Authorization: Bearer` khi mở WebSocket. Không gửi key trong message cấu hình: cách đó bị bỏ từ 2027-01-15.
+- Khoá API nằm trong **credential registry dùng chung** (§3.11); endpoint STT chỉ giữ `credential_id`. Soniox nhận key qua header `Authorization: Bearer` khi mở WebSocket. Không gửi key trong message cấu hình: cách đó bị bỏ từ 2027-01-15.
 
 ### 3.3 Phát hiện người nói cho họp nhóm
 
@@ -344,12 +345,14 @@ pub struct LiveSettings {
     pub hotkey: String,                     // "Alt+KeyL"
     pub scenario: Scenario,                 // Online | InPerson | ListenOnly
     pub mic_device: Option<String>,
-    pub stt: SttSettings,                   // Soniox { model } | Deepgram { model } | OpenAICompatible { base_url, model }
+    pub stt: SttEndpoint,                   // { protocol: DeepgramWs | OpenAIRealtime | Soniox | OpenAIBatch, base_url, model, credential: Option<CredentialId> }
+    pub translate_llm: LlmEndpoint,         // { protocol: Claude | OpenAICompatible, base_url, model, credential: Option<CredentialId> }
+    pub advisor_llm: LlmEndpoint,
+    pub summary_llm: LlmEndpoint,           // model mặc định "claude-opus-5-5"
     pub room_language: SttLanguageSetting,  // Auto | "vi" | "en" | …
     pub remote_language: SttLanguageSetting,
     pub diarization: bool,                  // true
     pub speaker_suggestions: SuggestMode,   // Ask (mặc định) | AutoHighConfidence | Off
-    pub summary_model: String,              // "claude-opus-5-5"
     pub translation: LiveTranslationMode,  // OneWay { target } (mặc định, target = primary) | TwoWay | Auto
     pub stt_language_hints: Vec<String>,    // mặc định ["ja", primary]
     pub honorific_style: HonorificStyle,    // KeepSan (mặc định) | Vietnamese
@@ -363,14 +366,14 @@ pub struct LiveSettings {
 
 Tab **Live** trong Settings gồm:
 - thiết bị mic, có thanh đo mức âm;
-- STT: provider, key, model, nút "Kiểm tra kết nối";
+- **Kết nối** của riêng Live: STT, LLM dịch, LLM advisor, LLM tóm tắt. Mỗi mục có giao thức, base URL, model, chọn key từ registry, và nút "Kiểm tra kết nối";
 - ngôn ngữ từng phía;
 - diarization và gợi ý tên;
 - model tóm tắt;
 - phụ đề;
 - phím tắt (dùng lại `HotkeyRecorder`).
 
-Provider dịch dùng chung tab **Provider** hiện có (mặc định Claude).
+Live **không** đọc hay ghi section `provider` của Selection và Screenshot (§3.11).
 
 ### 3.9 Quyền hệ thống, đóng gói, riêng tư
 
@@ -383,6 +386,52 @@ Provider dịch dùng chung tab **Provider** hiện có (mặc định Claude).
   - export chỉ diễn ra khi người dùng bấm.
   
   README cần một mục giải thích rõ luồng dữ liệu.
+
+### 3.11 Settings và API key: cô lập theo từng tính năng
+
+**Yêu cầu** (chủ dự án): đổi API key hay model ở Live không được ảnh hưởng tới Selection và Screenshot. API key có thể nằm trong registry chung, nhưng settings (profile, model…) độc lập cho từng tính năng.
+
+**Mô hình hai tầng:**
+
+```
+Settings
+├─ general …
+├─ credentials: [ CredentialMeta { id, label, kind, created_at } ]   ← registry chung, CHỈ metadata
+├─ provider: ProviderSettings                                        ← giữ nguyên: thuộc Selection + Screenshot
+└─ features
+   ├─ selection { hotkey }                (dùng `provider`, như hiện nay)
+   ├─ screenshot { hotkey }               (dùng `provider`, như hiện nay)
+   └─ live { stt, translate_llm, advisor_llm, summary_llm, … }       ← endpoint riêng, chỉ trỏ tới credential id
+OS keychain (service com.qtranslate.app)
+   account = "<credential id>" → secret
+```
+
+1. **Credential registry, dùng chung, chỉ chứa key.**
+   - Settings chỉ lưu metadata (`id`, tên hiển thị, loại: Claude / OpenAI-compatible / Deepgram / Soniox / custom). Secret nằm trong keychain với account là `id`, qua `app::secrets` như hiện nay.
+   - Hai key hiện có được giữ nguyên tên account (`claude-api-key`, `openai-api-key`) và xuất hiện trong registry như hai credential có sẵn. Không phải nhập lại key, và không phải chuyển dữ liệu trong keychain.
+   - Đổi *giá trị* của một key là thay đổi dùng chung, nên UI ghi rõ "Key này đang được dùng bởi: Selection, Screenshot, Live" và hỏi xác nhận. Muốn Live dùng key riêng thì **thêm credential mới** (ví dụ "Claude – Live") rồi chọn nó trong Live. Các tính năng khác không bị đụng tới.
+   - Xoá một credential đang được dùng thì bị chặn, kèm danh sách nơi đang dùng.
+2. **Endpoint và model thuộc về từng tính năng.**
+   - `LiveSettings` có các `SttEndpoint` / `LlmEndpoint` riêng. Mỗi endpoint chỉ giữ `credential: Option<CredentialId>`, không chép secret.
+   - Live **không bao giờ đọc hay ghi** `settings.provider`. Selection và Screenshot không đọc `features.live`.
+   - **Khởi tạo một lần bằng cách sao chép.** Lần đầu `features.live` chưa có trong file, `settings::load()` tạo `translate_llm` và `advisor_llm` từ `provider` hiện tại (cùng giao thức, base URL, model, credential id). `summary_llm` dùng cùng giao thức và credential nhưng model mặc định là `claude-opus-5-5` khi giao thức là Claude. Sau đó các endpoint này **độc lập**: đổi model trong Live không đổi `provider`, và ngược lại.
+3. **Nâng cấp không phá dữ liệu cũ.**
+   - `provider` giữ nguyên tên và hình dạng JSON, vẫn được Selection và Screenshot dùng như trước.
+   - `credentials` và `features.live` dùng `#[serde(default)]`.
+   - `CURRENT_VERSION` tăng lên 2, chỉ để đánh dấu đã khởi tạo bằng sao chép, không đổi dữ liệu cũ. File cũ vẫn đọc được, và một bản cũ của app đọc file mới thì bỏ qua các field lạ, vì Settings đã chịu được field lạ.
+   - Muốn tách tiếp Selection khỏi Screenshot thì dùng cùng cơ chế: `features.screenshot.llm: Option<LlmEndpoint>`, với `None` nghĩa là dùng `provider`. Ngoài phạm vi Live.
+4. **Lúc chạy.**
+   - Mỗi tính năng tự dựng provider của nó từ endpoint của chính nó. Cache trong `Secrets` theo account vẫn dùng chung, nên đọc keychain một lần.
+   - Khi nhận `settings://changed`, mỗi tính năng chỉ so **section của mình** (và credential mà nó tham chiếu) để quyết định có dựng lại client hay không. Ví dụ, đổi model ở Live không làm phiên dịch selection đang chạy bị huỷ.
+   - Lệnh dành riêng cho Live: `live_test_endpoint(role)`. Lệnh cho registry thuộc shell: `app_list_credentials`, `app_add_credential(label, kind)`, `app_set_credential_secret(id, value)`, `app_remove_credential(id)`, `app_credential_usage(id)`. `app_get_api_key` / `app_set_api_key` hiện có trở thành wrapper cho `claude-api-key` / `openai-api-key`, để tab Provider không phải sửa.
+5. **Kiểm thử** (`app/settings.rs`):
+   - file v1 (không có `credentials`, không có `live`) đọc ra `provider` y hệt, và `live` được sao chép đúng;
+   - đổi `features.live.translate_llm.model` thì `provider` không đổi, và ngược lại;
+   - registry luôn có hai credential có sẵn với đúng tên account cũ;
+   - không xoá được credential đang được dùng;
+   - JSON vẫn dùng camelCase và field lạ vẫn bị bỏ qua như hiện nay.
+   
+   `ipc.ts` phải mirror các kiểu mới: `CredentialMeta`, `SttEndpoint`, `LlmEndpoint`.
 
 ### 3.10 Chi phí ước tính
 
@@ -434,7 +483,7 @@ Tiếng Việt có thể tốn nhiều token hơn tiếng Anh, nên các con s�
 | `crates/qtranslate-core/src/llm/` | `ChatRequest.cache` → `cache_control` trong `claude.rs`; structured output (`output_config.format`) cho advisor |
 | `crates/qtranslate-core/src/translate/prompt.rs` | Prompt `Live` có tên người nói, người dự, ghi chú cuộc họp; thêm prompt cho advisor và tóm tắt |
 | `src-tauri/src/features/live/` | `mod.rs`, `capture/{mod,macos,windows,linux}.rs`, `window.rs`, `commands.rs` |
-| Shell | `features::all()`, `FeatureSettings.live`, lệnh trong `lib.rs`, tài khoản keychain mới |
+| Shell | `features::all()`, `FeatureSettings.live`, **credential registry** (`Settings.credentials`, lệnh `app_*_credential*`), khởi tạo `live` bằng sao chép từ `provider` trong `settings::load()`, `CURRENT_VERSION = 2`, lệnh trong `lib.rs` |
 | Frontend | `live.html`, `subtitles.html` (`rollupOptions.input`), `src/windows/live/`, `src/windows/subtitles/`, `src/features/live/settings.tsx` + `registry.ts`, `src/lib/ipc.ts` |
 | `capabilities/default.json` | cửa sổ `live`, `live-subtitles` |
 | CLI | `--live`, `--live-file <wav> [--remote <wav>]` (chạy cả pipeline trên file ghi âm, mỗi phía một file), `--preview-live` (UI với dữ liệu mẫu nhiều người nói) |
