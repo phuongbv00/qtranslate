@@ -2,6 +2,7 @@
 
 > Trạng thái: bản nháp thiết kế (v3) · 2026-12-19 · chưa có code.
 > v3: đổi STT mặc định sang Soniox, thêm khảo sát thị trường Việt Nam (§8).
+> v4: cặp ngôn ngữ chính là **Nhật → Việt** (D4, §3.4a).
 
 ## 0. Quyết định đã chốt
 
@@ -10,6 +11,7 @@
 | D1 | **Dùng cloud trước.** STT trên máy (whisper.cpp) và speaker embedding trên máy để sau. | Không có model native và không phải tải model, nên rủi ro build trên Windows ARM64 / Linux arm64 biến mất. Âm thanh được gửi lên dịch vụ STT. |
 | D2 | **Ưu tiên hệ Claude.** | Claude lo mọi việc trên văn bản: dịch, gợi ý tên người nói, sửa nhãn người nói, gộp người trùng, tóm tắt biên bản. Claude API hiện **không nhận audio** (Media chỉ có Vision và PDF, đã kiểm tra trên docs ngày 2026-12-19), nên STT phải dùng một dịch vụ khác, giữ ở mức tối thiểu và thay được. |
 | D3 | **Phải hỗ trợ họp nhóm**, không chỉ 1-1. | Micro ≠ "Tôi". Mỗi phía (phòng này / online) có thể có nhiều người, nên diarization phải chạy trên **cả hai kênh**. Danh tính người nói phải ổn định suốt buổi họp dài. |
+| D4 | **Cặp chính là Nhật → Việt.** Kịch bản điển hình: team Việt Nam họp với khách hàng hoặc đối tác Nhật, kiểu offshore hoặc BrSE. | Mặc định **dịch một chiều**: chỉ lời không phải tiếng Việt mới được dịch sang tiếng Việt; lời tiếng Việt hiện nguyên văn, không gọi LLM. STT dùng `language_hints = ["ja","vi"]`. Prompt, bộ lọc câu đệm, cách cắt câu và mẫu biên bản đều làm riêng cho tiếng Nhật (§3.4a). Các cặp khác (Anh, Hàn…) vẫn chạy được nhờ chế độ Auto. |
 
 ## 1. Mục tiêu và các kịch bản
 
@@ -205,8 +207,27 @@ Các giới hạn này được ghi trong tài liệu, và cách sửa nhanh là
   - Cần thêm hỗ trợ `cache_control` cho `ChatRequest` / `ClaudeProvider` (`cache: bool`), có test hình dạng request.
 - **Tên người nói trong ngữ cảnh.** Mỗi lượt được gửi dạng `<speaker>Minh</speaker><text>…</text>`. Điều này quan trọng với họp nhóm: Claude chọn đúng đại từ và xưng hô (anh/chị/em…), và hiểu "anh ấy" đang chỉ ai.
 - **Song song nhưng giữ thứ tự.** `JoinSet` với tối đa 3 request cùng lúc. Họp nhóm có nhiều lượt rất ngắn ("ừ", "OK", "đúng rồi"): lượt dưới 3 từ thì không dịch nếu là từ đệm, hoặc gộp vào lượt kế tiếp của cùng người, để đỡ request.
-- Đích là `TranslationTarget::Auto` theo từng lượt, nên cuộc họp nhiều ngôn ngữ vẫn tự hoạt động. Người dùng chọn được ngôn ngữ đích cố định trên thanh trên cùng.
+- **Chế độ dịch** (`live.translation`):
+  - **Mặc định là `OneWay { target: primary }`**, ví dụ Nhật → Việt. Lượt nói mà STT báo là tiếng Việt (trường `language` trên token của Soniox; nếu không có thì dùng `detect()`) được hiện nguyên văn và không gửi request dịch. Họp Việt–Nhật thường có khoảng nửa số lượt là tiếng Việt, nên cách này giảm chi phí và giảm chữ thừa trên màn hình.
+  - **`TwoWay`**: dịch cả lời tiếng Việt sang tiếng Nhật, cho BrSE hoặc phiên dịch muốn kiểm tra cách nói tiếng Nhật của mình.
+  - **`Auto`**: hành vi hiện tại của `TranslationTarget::Auto`.
+  - Người dùng đổi được chế độ trên thanh trên cùng.
 - `TranslateEvent::Restart` giữ nguyên ngữ nghĩa.
+
+### 3.4a Tối ưu cho tiếng Nhật → Việt
+
+| Đặc điểm tiếng Nhật | Ảnh hưởng | Cách xử lý |
+|---|---|---|
+| **Động từ đứng cuối câu**, phủ định cũng ở cuối (〜ません, 〜ないです) | Dịch partial giữa câu dễ sai nghĩa hoàn toàn, chẳng hạn "làm được" thành "không làm được" | **Không dịch sớm** từ partial tiếng Nhật; chỉ dịch khi câu đã chốt. Lúc đang nói, vẫn hiện partial tiếng Nhật để người biết tiếng Nhật đọc theo. |
+| **Lượt nói dài**: giải thích dài bằng kính ngữ, nhiều câu liền nhau | Nếu đợi hết lượt mới dịch thì độ trễ tới 10–20 s | **Cắt theo câu**: một câu tiếng Nhật đã chốt (có 。？, hoặc ngừng ≥ 400 ms sau đuôi câu như です / ます / ました / でしょうか…) được dịch ngay, rồi nối vào cùng bong bóng. Vì phần đầu được cache, mỗi câu thêm vào rất rẻ. |
+| **Aizuchi** (câu đệm: はい / ええ / なるほど / そうですね / 確かに…) | Nhiều lượt rất ngắn, rối màn hình, tốn request. Câu đệm của người nghe chen vào giữa lời người nói còn làm diarization bị lẫn. | Lọc theo danh sách: không dịch, hiện mờ; tuỳ chọn ẩn hẳn. Lượt chỉ có aizuchi của người khác chen giữa lượt của một người thì không làm vỡ khối hội thoại của người đó. |
+| **Kính ngữ** (敬語, 謙譲語) và hậu tố tên (〜さん / 〜様) | Dịch máy hay làm mất sắc thái lịch sự, hoặc dịch tên sai | Prompt: dịch kính ngữ sang tiếng Việt lịch sự tương ứng (ạ, dạ, quý công ty…). Mặc định **giữ "-san"** (Tanaka-san), vì team Việt–Nhật hay giữ hậu tố này; có tuỳ chọn đổi sang "anh / chị". 御社 / 弊社 dịch thành "quý công ty" / "công ty chúng tôi". |
+| **Cách nói gián tiếp**: 検討します, ちょっと難しいですね, 前向きに… | Dịch sát chữ thì người Việt hiểu là "đồng ý xem xét", trong khi ý thật thường là từ chối khéo | Tuỳ chọn **"Gợi ý sắc thái"** (P1): Claude thêm một chú thích ngắn in nhỏ dưới bản dịch khi gặp cách nói này, ví dụ *"(cách nói giảm, thường mang nghĩa khó chấp nhận)"*. Chú thích tách khỏi bản dịch (`UtteranceView.note`) để không làm sai bản dịch. Có thể dùng như một điểm khác biệt so với đối thủ. |
+| **Thuật ngữ IT / offshore**: 仕様書, 見積もり, 納期, 不具合, 改修, 検収, 工数, 結合テスト… | Dịch sai thuật ngữ thì biên bản vô dụng | **Bảng thuật ngữ** (glossary) Nhật–Việt có sẵn cho IT offshore, sửa được trong Settings, gửi vào system prompt (nên được cache) và vào context của Soniox. Người dùng thêm từ riêng của dự án vào "Ghi chú cuộc họp". |
+| **Tên người Nhật** (kanji có nhiều cách đọc), tên công ty, tên sản phẩm | STT ra sai kanji, Claude không nhận ra đó là tên | Danh sách người dự ghi được cả cách đọc, ví dụ `田中 (Tanaka)`, `鈴木 (Suzuki)`, rồi gửi làm context cho STT và Claude. Bản dịch tiếng Việt viết tên bằng romaji (Tanaka-san). |
+| **Nhiều người Nhật ở cùng một phía** (khách hàng họp từ phòng của họ) | Diarization phía `Remote` phải tách được 3–5 giọng qua codec của Zoom/Teams | Spike phải có bản ghi kiểu này; trường hợp xấu nhất vẫn có lớp 4 (sửa tay). |
+
+**Chọn model dịch:** mặc định vẫn là Haiku 5.5. Spike cần chấm thử **Haiku 5.5 so với Sonnet 5.5** trên các câu Nhật → Việt có kính ngữ và cách nói gián tiếp; người chấm nên là người biết cả hai thứ tiếng (BrSE). Nếu Sonnet tốt hơn rõ rệt thì đặt Sonnet làm mặc định cho cặp ja→vi. Chi phí dịch khi đó khoảng $0.3–0.4/giờ thay vì $0.05/giờ (cache read $0.10/MTok, output $10/MTok).
 
 ### 3.5 Tóm tắt cuộc họp (Claude)
 
@@ -215,6 +236,11 @@ Các giới hạn này được ghi trong tài liệu, và cách sửa nhanh là
 - Model đặt riêng (`live.summary_model`), mặc định `claude-opus-5-5` vì mỗi buổi họp chỉ chạy một lần và cần chất lượng; đổi được sang Sonnet / Haiku.
 - Kết quả được stream vào cửa sổ.
 - Transcript dài được chia khúc, mỗi khúc tóm tắt riêng rồi tóm tắt các bản tóm tắt. Không cắt bớt transcript một cách âm thầm.
+- **Hai mẫu biên bản:**
+  - **"Biên bản họp" tiếng Việt** cho nội bộ;
+  - **"議事録" tiếng Nhật** (日時・参加者・議題・決定事項・宿題 (担当・期限)・次回) để gửi lại cho khách sau buổi họp. Khách Nhật thường mong nhận biên bản theo dạng này, nên đây là tính năng có giá trị cao với team offshore.
+  
+  Cả hai mẫu đều lấy từ cùng một transcript.
 
 ### 3.6 Mô hình dữ liệu và hợp đồng frontend ↔ Rust
 
@@ -276,6 +302,11 @@ pub struct LiveSettings {
     pub diarization: bool,                  // true
     pub speaker_suggestions: SuggestMode,   // Ask (mặc định) | AutoHighConfidence | Off
     pub summary_model: String,              // "claude-opus-5-5"
+    pub translation: LiveTranslationMode,  // OneWay { target } (mặc định, target = primary) | TwoWay | Auto
+    pub stt_language_hints: Vec<String>,    // mặc định ["ja", primary]
+    pub honorific_style: HonorificStyle,    // KeepSan (mặc định) | Vietnamese
+    pub nuance_notes: bool,                 // false (P1)
+    pub glossary: Vec<GlossaryEntry>,       // có sẵn bộ IT offshore Nhật–Việt
     pub show_original: bool,
     pub subtitles: SubtitleSettings,
     pub save_transcripts: bool,             // false
@@ -375,7 +406,7 @@ Tiếng Việt có thể tốn nhiều token hơn tiếng Anh, nên các con s�
 
 | Giai đoạn | Nội dung | Kết quả |
 |---|---|---|
-| **Spike** (vài ngày) | So Soniox với Deepgram trên cùng các bản ghi: tiếng Việt, Việt–Anh nói lẫn, Việt–Nhật; diarization trên bản ghi nhóm; độ trễ, chi phí, đi qua proxy. ScreenCaptureKit audio, WASAPI loopback. | Chốt provider STT và cấu hình mặc định |
+| **Spike** (vài ngày) | So Soniox với Deepgram trên cùng các bản ghi, **ưu tiên bản ghi họp Nhật–Việt thật** (khách Nhật 2–4 người qua Zoom/Teams, team Việt trong phòng): độ chính xác tiếng Nhật, tách người nói phía Nhật, cắt câu; chấm thử Haiku và Sonnet cho bản dịch ja→vi; độ trễ, chi phí, đi qua proxy. ScreenCaptureKit audio, WASAPI loopback. | Chốt provider STT và cấu hình mặc định |
 | **P0** | Thu 2 phía (macOS, Windows). Soniox real-time (Deepgram làm phương án thay thế). Lớp 1 + 2 + 4 (phía, diarization của provider, sửa tay). Dịch bằng Claude có cache và tên người nói. Cửa sổ chat nhóm. Phím tắt, tray, `--live-file`. | Dịch live được cả họp nhóm online, lai và trực tiếp |
 | **P1** | Lớp 3 (Claude gợi ý tên, gộp, sửa nhãn), người dự và ghi chú, chống tiếng vọng, tóm tắt cuộc họp, overlay phụ đề, export | Biên bản dùng được ngay sau buổi họp |
 | **P2** | Linux, process tap theo ứng dụng, lưu lịch sử, OpenAI-compatible batch, STT và embedding trên máy (chế độ không cần mạng) | Hoàn thiện |
@@ -410,7 +441,7 @@ Nguồn chủ yếu là trang của chính các nhà cung cấp và blog tổng 
 
 **Bài học cho qTranslate:**
 1. **"Không bot" là điểm bán.** qTranslate thu âm thanh ngay trên máy, nên chạy được với mọi ứng dụng họp và cả họp trực tiếp, không phụ thuộc nền tảng. UI và README nên nói rõ điều này.
-2. **Mặc định họp hai chiều Việt–Anh**, kèm preset **Việt–Nhật** (và Việt–Hàn) cho các team outsourcing. `TranslationTarget::Auto` đã xử lý được hai chiều; cần thêm preset cặp ngôn ngữ và `language_hints` tương ứng cho STT.
+2. **Ngách Nhật–Việt (offshore, BrSE) là trọng tâm (D4).** Đối thủ chuyên ngách này (Doraverse) cho thấy có nhu cầu. Điểm khác biệt của qTranslate: không bot, dịch Nhật → Việt có ngữ cảnh và bảng thuật ngữ, gợi ý sắc thái cho cách nói gián tiếp, và xuất 議事録 tiếng Nhật.
 3. **Nói lẫn Việt–Anh** (thuật ngữ IT chen vào câu tiếng Việt) là chuyện bình thường. STT phải chịu được, và prompt dịch phải giữ nguyên thuật ngữ. Đây là tiêu chí số 1 khi spike.
 4. **Biên bản theo mẫu doanh nghiệp Việt Nam**: tóm tắt (§3.5) nên có mẫu "Biên bản họp" gồm thời gian, thành phần tham dự, nội dung, kết luận, phân công, hạn chót. Có thể xuất ra .docx (P2).
 5. **Phân vai và tên người nói** là tính năng ai cũng quảng cáo. Danh sách người dự + gợi ý tên của Claude (§3.3) là đúng hướng.
