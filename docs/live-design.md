@@ -5,6 +5,17 @@
 > v4: cặp ngôn ngữ chính là **Nhật → Việt** (D4, §3.4a).
 > v5: **không vendor lock-in**, đích cuối là self-hosted (D5, §3.0, §9). STT nói chuyện qua giao thức mở; Soniox, Deepgram… chỉ là adapter.
 
+## Nguyên tắc định hướng
+
+> "Trước mắt dùng cloud để speedrun, nhưng thiết kế phải mở lối đi self-host, hoặc dựa trên standard đa nhà cung cấp, để làm chủ lõi công nghệ, không bị phụ thuộc quá nhiều vào một vendor cụ thể." (chủ dự án, 2026-12-19)
+
+Hệ quả, áp dụng cho mọi quyết định bên dưới:
+1. **Tốc độ trước.** P0 dùng dịch vụ cloud có sẵn và chưa tự host gì cả.
+2. **Lõi thuộc về mình.** Pipeline, mô hình dữ liệu, tách người nói, prompt và bộ đánh giá nằm trong `qtranslate-core`. Không dùng SDK hay tính năng chỉ một vendor có.
+3. **Chuẩn mở ở mọi biên**: OpenAI Realtime transcription, WebSocket kiểu Deepgram, OpenAI-compatible chat (kèm Claude Messages). Vendor nào cũng chỉ là một adapter, và đổi vendor là đổi cấu hình endpoint.
+4. **Quyết định bằng số đo.** Chọn hay bỏ một vendor, hay chuyển sang tự host, đều dựa trên `--live-eval` chạy trên dữ liệu thật.
+5. **Lối thoát luôn mở.** Mỗi thành phần cloud phải có ít nhất một phương án tự host nói cùng giao thức (§9). Thành phần nào không có thì chỉ được làm tuỳ chọn, không được làm tuyến chính.
+
 ## 0. Quyết định đã chốt
 
 | # | Quyết định | Hệ quả |
