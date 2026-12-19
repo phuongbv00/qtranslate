@@ -3,6 +3,7 @@
 > Trạng thái: bản nháp thiết kế (v3) · 2026-12-19 · chưa có code.
 > v3: đổi STT mặc định sang Soniox, thêm khảo sát thị trường Việt Nam (§8).
 > v4: cặp ngôn ngữ chính là **Nhật → Việt** (D4, §3.4a).
+> v5: **không vendor lock-in**, đích cuối là self-hosted (D5, §3.0, §9). STT nói chuyện qua giao thức mở; Soniox, Deepgram… chỉ là adapter.
 
 ## 0. Quyết định đã chốt
 
@@ -12,6 +13,7 @@
 | D2 | **Ưu tiên hệ Claude.** | Claude lo mọi việc trên văn bản: dịch, gợi ý tên người nói, sửa nhãn người nói, gộp người trùng, tóm tắt biên bản. Claude API hiện **không nhận audio** (Media chỉ có Vision và PDF, đã kiểm tra trên docs ngày 2026-12-19), nên STT phải dùng một dịch vụ khác, giữ ở mức tối thiểu và thay được. |
 | D3 | **Phải hỗ trợ họp nhóm**, không chỉ 1-1. | Micro ≠ "Tôi". Mỗi phía (phòng này / online) có thể có nhiều người, nên diarization phải chạy trên **cả hai kênh**. Danh tính người nói phải ổn định suốt buổi họp dài. |
 | D4 | **Cặp chính là Nhật → Việt.** Kịch bản điển hình: team Việt Nam họp với khách hàng hoặc đối tác Nhật, kiểu offshore hoặc BrSE. | Mặc định **dịch một chiều**: chỉ lời không phải tiếng Việt mới được dịch sang tiếng Việt; lời tiếng Việt hiện nguyên văn, không gọi LLM. STT dùng `language_hints = ["ja","vi"]`. Prompt, bộ lọc câu đệm, cách cắt câu và mẫu biên bản đều làm riêng cho tiếng Nhật (§3.4a). Các cặp khác (Anh, Hàn…) vẫn chạy được nhờ chế độ Auto. |
+| D5 | **Không vendor lock-in. Đích cuối là toàn bộ model tự host.** Chất lượng tốt mà phải khoá vào một nhà cung cấp thì cũng không nhận. | Core chỉ biết các **giao thức mở**: OpenAI Realtime transcription, giao thức WebSocket kiểu Deepgram, OpenAI-compatible chat. Mỗi nhà cung cấp cloud là một adapter, đổi bằng cấu hình (base URL, key). Không dùng tính năng chỉ một vendor có. Diarization tách thành một bước riêng, không buộc vào STT. Có bộ đánh giá chạy trên mọi provider (§3.0). Lộ trình self-hosted ở §9. |
 
 ## 1. Mục tiêu và các kịch bản
 
@@ -111,6 +113,35 @@ Sơ đồ đi theo ba tầng của repo:
 | `src-tauri/src/features/live/` | `LiveFeature: Feature`, `capture/{macos,windows,linux}.rs`, state, cửa sổ, lệnh `live_*`, sự kiện `live://…`. |
 | Không có crate native mới | Theo D1. Sau này nếu thêm STT trên máy thì mới tạo `crates/qtranslate-speech`. |
 
+### 3.0 Nguyên tắc chống lock-in
+
+1. **Giao thức trước, vendor sau.** Mỗi chức năng có một giao thức chuẩn mà cả cloud lẫn self-hosted đều nói được:
+
+| Chức năng | Giao thức chuẩn trong core | Cloud hôm nay | Self-hosted sau này |
+|---|---|---|---|
+| STT streaming | **OpenAI Realtime transcription** (`/v1/realtime`, WebSocket) | OpenAI | vLLM (Voxtral Mini 4B Realtime, Qwen3-ASR), WhisperLiveKit, speaches, LocalAI |
+| STT streaming kèm speaker | **WebSocket kiểu Deepgram** (`/v1/listen`) | Deepgram | WhisperLiveKit (có endpoint Deepgram-compatible, diarization bằng Sortformer); Deepgram self-hosted (bản enterprise, chạy container) |
+| STT batch | OpenAI `/v1/audio/transcriptions` | OpenAI, Groq… | vLLM, WhisperLiveKit, speaches, whisper.cpp server |
+| Dịch / advisor / tóm tắt | Messages API của Claude **và** OpenAI-compatible chat (đã có trong app) | Claude | vLLM / SGLang / Ollama / LM Studio với model mở |
+| Diarization lại sau buổi họp | Bước batch riêng (§3.3, lớp 2b) | (provider batch) | pyannote, Sortformer |
+
+   Adapter riêng cho vendor (ví dụ **Soniox**) chỉ là **tuỳ chọn thêm**. Vendor đó có thể rẻ hoặc tốt nhưng không phải tuyến chính, vì không có server self-hosted nào nói giao thức của họ, và mình không tìm thấy bản on-prem.
+
+2. **Core không dùng tính năng chỉ một vendor có.** Nếu provider có thì dùng, không có thì core vẫn chạy:
+   - Thiếu `language` của từng từ thì dùng `detect()` trên máy.
+   - Thiếu `speaker` thì để bước Diarizer riêng lo.
+   - Prompt caching của Claude là tuỳ chọn. Thiết kế ngữ cảnh append-only (§3.4) cũng có lợi với **prefix caching tự động của vLLM / SGLang**.
+   - Structured output đi qua `ChatRequest.json_schema`: Claude map sang `output_config.format`, OpenAI-compatible map sang `response_format: json_schema`, mà vLLM cũng hỗ trợ. Kết quả luôn được parse "khoan dung" và validate lại.
+   - `effort` chỉ gửi khi provider là Claude.
+3. **Dữ liệu thuộc về người dùng.** Transcript, người nói, bản dịch và biên bản dùng định dạng JSON của qTranslate (có `version`), export được. Không phụ thuộc định dạng của vendor nào.
+4. **Đổi provider là đổi cấu hình, quyết định bằng số đo.** `qtranslate --live-eval <bộ bản ghi> --stt <profile> --llm <profile>` chạy cả pipeline trên bộ bản ghi chuẩn (Nhật–Việt), rồi in ra:
+   - CER theo từng ngôn ngữ, DER thô, độ trễ p50/p90 tới partial và tới bản dịch;
+   - chi phí ước tính;
+   - bản dịch, để người chấm (BrSE) đánh giá.
+   
+   Cùng một bộ chạy được với Soniox, Deepgram, vLLM, WhisperLiveKit hay Claude so với Qwen. Test tự động dùng server giả cho từng giao thức (conformance tests), nên một adapter mới phải qua cùng một bộ kiểm tra.
+5. **Profile endpoint.** Mỗi chức năng (STT, LLM dịch, LLM tóm tắt) chọn một *profile* gồm giao thức, base URL, model, key trong keychain (tuỳ chọn, vì server nội bộ có thể không cần key) và cách đi qua proxy. Ví dụ: `Claude cloud`, `Soniox cloud`, `GPU server công ty (vLLM)`, `Máy này (localhost)`.
+
 ### 3.1 Thu âm: kênh = **phía**, không phải người
 
 `Side::Room` là micro, gồm mọi người trong phòng. `Side::Remote` là âm thanh hệ thống, gồm mọi người ở xa. Theo D3, kênh chỉ cho biết **phía**, còn việc tách từng người là việc của diarization (§3.3).
@@ -144,13 +175,13 @@ pub enum SttEvent {
 
 | Provider | Vai trò | Lý do |
 |---|---|---|
-| **Soniox, real-time qua WebSocket** (`stt-rt-v6`) | **Mặc định đề xuất** | Theo trang giá và docs của Soniox (đọc ngày 2026-12-19): **$0.12/giờ, đã gồm diarization**; có tiếng Việt; tách được tới 15 người mỗi phiên; mỗi token có `speaker` và `language`; có `language_hints` cho cuộc họp Việt–Anh nói lẫn. Soniox không lưu audio của phiên real-time. Giới hạn: một phiên dài tối đa 300 phút, nên họp dài hơn phải mở phiên mới (dùng cơ chế `epoch` ở §3.3). Docs cũng nói nhãn người nói "có thể đổi rồi mới ổn định", nên UI phải cho phép một lượt nói đổi người (cơ chế `revision`). |
-| Deepgram, streaming qua WebSocket (Nova-3) | Phương án thay thế | Có tiếng Việt và diarization khi streaming, nhưng diarization tính thêm tiền: khoảng $0.41/giờ cho mỗi phía, gấp khoảng 3 lần Soniox. Không thấy nói tới code-switching có tiếng Việt. |
-| OpenAI-compatible `POST {base}/audio/transcriptions` | Dự phòng, khi người dùng đã có key OpenAI hoặc server tương thích | Dạng batch theo từng đoạn, cần VAD cục bộ (`vad.rs`). **Mỗi request không biết người nói của các request trước**, nên trong mỗi phía chỉ có một "người" ⇒ không đủ cho họp nhóm. Chỉ hợp với 1-1 online. UI ghi rõ điều này. |
-| Provider streaming khác | Sau này | Thêm bằng cùng trait. |
+| **Adapter "Deepgram protocol"** (`/v1/listen`, base URL đổi được) | **Tuyến chính, có speaker** | Một adapter dùng được cho Deepgram cloud hôm nay, **WhisperLiveKit tự host** (Whisper / Qwen3-ASR / Voxtral cùng diarization Sortformer) và Deepgram self-hosted. Deepgram cloud có tiếng Việt và Nhật, diarization tính thêm (≈ $0.41/giờ mỗi phía). |
+| **Adapter "OpenAI Realtime transcription"** (`/v1/realtime`) | **Tuyến chính, chưa có speaker** | Đây là giao thức mà nhiều server mở nói nhất: vLLM (Voxtral Realtime, Qwen3-ASR), WhisperLiveKit, speaches, LocalAI. Bản của vLLM chỉ là một tập con với tên sự kiện riêng (`transcription.delta` / `done`), nên adapter phải chịu được cả hai biến thể, và có test cho từng biến thể. Giao thức này không có `speaker`, nên khi dùng nó thì phải chạy Diarizer riêng (§3.3). |
+| Adapter Soniox (`stt-rt-v6`) | **Tuỳ chọn**, nếu spike cho thấy tốt rõ rệt | Theo trang của Soniox (đọc 2026-12-19): $0.12/giờ đã gồm diarization, có tiếng Nhật và Việt, tối đa 15 người, phiên dài tối đa 300 phút. Giao thức độc quyền và chỉ có cloud, nên không làm tuyến chính. Core không dùng gì chỉ Soniox có. |
+| OpenAI-compatible `POST {base}/audio/transcriptions` | Dự phòng / 1-1 | Dạng batch theo đoạn, cần VAD cục bộ (`vad.rs`). Không giữ được người nói giữa các request. Tự host được bằng vLLM, whisper.cpp server, speaches. |
 
-- **Mỗi phía một phiên.** Mỗi phía một WebSocket, nên đặt được **gợi ý ngôn ngữ riêng cho từng phía** (ví dụ phòng `["vi","en"]`, đối tác `["ja"]`). Kiểu nói tiếng Việt chen thuật ngữ tiếng Anh rất phổ biến ở các công ty IT Việt Nam, nên mặc định dùng `language_hints = [primary, "en"]`. Spike phải xác nhận Soniox xử lý được kiểu nói lẫn này.
-- **Không dùng dịch có sẵn của Soniox để làm bản dịch chính.** Soniox có dịch real-time, nhưng theo D2, bản dịch do Claude làm vì Claude có ngữ cảnh cuộc họp, tên người nói và ghi chú. Bản dịch của Soniox có thể dùng làm phụ đề nháp siêu nhanh (để sau, tính thêm tiền token).
+- **Mỗi phía một phiên.** Mỗi phía một WebSocket, nên đặt được **gợi ý ngôn ngữ riêng cho từng phía** (ví dụ phòng `["vi","en"]`, đối tác `["ja"]`). Kiểu nói tiếng Việt chen thuật ngữ tiếng Anh rất phổ biến ở các công ty IT Việt Nam, nên mặc định dùng `language_hints = [primary, "en"]`. Spike phải xác nhận provider được chọn xử lý được kiểu nói lẫn này. Gợi ý ngôn ngữ gửi theo cách mà từng giao thức hỗ trợ (`language` / `language_hints` / `prompt`).
+- **Không dùng tính năng dịch có sẵn của STT** (Soniox, WhisperLiveKit đều có). Bản dịch luôn đi qua LLM profile của người dùng, vì LLM có ngữ cảnh cuộc họp, tên người nói và bảng thuật ngữ. Như vậy đổi STT không làm đổi chất lượng dịch.
 - **Keyterms**: tên người dự và thuật ngữ trong "Ghi chú cuộc họp" được gửi cho STT để nhận đúng tên riêng.
 - **Bền bỉ**:
   - gửi keep-alive khi im lặng;
@@ -172,7 +203,13 @@ Có bốn lớp. Lớp sau sửa lớp trước. Lớp người dùng luôn th�
 - Lượt quá ngắn (dưới 3 từ) mà người nói khác hai lượt kẹp hai bên được đánh dấu `confidence: Low`, vì diarization hay nhầm ở đoạn ngắn.
 - **Kết nối lại**: provider đánh số lại người nói từ đầu, vì đây là một phiên mới. Người xuất hiện sau `epoch` mới sẽ là người *chưa xác nhận*, viền đứt. Nếu chỉ có một người mới và lượt cuối trước khi ngắt là của một người cụ thể, app gán tạm cho người đó. Còn lại để lớp 3 đề xuất gộp.
 
-**Lớp 3, Claude làm `SpeakerAdvisor`** (văn bản, chạy định kỳ khoảng 30 s một lần hoặc sau 8 lượt mới, Haiku 5.5, structured output):
+**Lớp 2b, Diarizer riêng, không phụ thuộc STT** (P2). `trait Diarizer` nhận audio của từng phía và trả về các khoảng `(start, end, speaker)`. Pipeline ghép kết quả này với mốc thời gian từng từ của STT. Dùng khi STT không có speaker (OpenAI Realtime, vLLM), hoặc khi muốn diarization giống nhau bất kể đổi STT nào. Có hai cách chạy:
+- **Online**: speaker embedding + clustering như bản v1 (sherpa-onnx, chạy trên máy hoặc trên server), hoặc Sortformer streaming.
+- **Sau buổi họp**: chạy lại diarization dạng batch (pyannote / Sortformer, chính xác hơn streaming) trên audio ghi tạm, chỉ để làm biên bản. Chỉ chạy khi người dùng bật; audio tạm bị xoá ngay sau đó.
+
+Lưu ý: Sortformer streaming mặc định tối đa 4 người (WhisperLiveKit nhận `--sortformer-max-speakers` từ 1 đến 4). Với khách Nhật 2–4 người ở một phía thì đủ, nhưng họp đông hơn thì cần cách khác.
+
+**Lớp 3, LLM làm `SpeakerAdvisor`** (mặc định Claude) (văn bản, chạy định kỳ khoảng 30 s một lần hoặc sau 8 lượt mới, Haiku 5.5, structured output):
 - Đầu vào: danh sách người dự (nếu có), các lượt nói gần đây kèm `SpeakerId`, phía, mốc thời gian, và các nhãn người dùng đã khoá.
 - Đầu ra JSON, mỗi đề xuất có `confidence` và `reason` ngắn:
   - `name_suggestions`: `[{speaker, name, evidence}]`, suy ra từ cách mọi người gọi nhau ("Minh nói tiếp đi" → người nói *lượt sau* là Minh), lời tự giới thiệu, và danh sách người dự.
@@ -349,13 +386,17 @@ Giá lấy ngày 2026-12-19 từ trang giá của Soniox, Deepgram và OpenAI. �
 | OpenAI `gpt-4o-mini-transcribe` / `gpt-4o-transcribe(-diarize)` | $0.18 / $0.36 mỗi giờ (batch) | Không giữ được danh tính người nói giữa các request, nên không dùng cho họp nhóm. Bản realtime ($0.017/phút ≈ $1.02/giờ) không có diarization. |
 | FPT.AI / VNPT SmartVoice / Viettel AI | ≈ 600–700 đ/phút, tức khoảng $1.4–1.7/giờ | Bán theo gói tháng hoặc gói phút; VNPT có streaming trong gói. Docs không xác nhận có diarization. Đắt hơn Soniox khoảng 12 lần. |
 
-**Một giờ họp, dùng Soniox:**
+**Một giờ họp, ví dụ với Soniox (rẻ nhất trong các lựa chọn cloud):**
 
 | Kịch bản | STT | Claude | Tổng |
 |---|---|---|---|
 | Họp nhóm online / lai (2 phía) | ≈ $0.16–0.24 (phía phòng chỉ gửi khi có tiếng) | ≈ $0.15–0.30 | **≈ $0.3–0.55** |
 | Họp nhóm trực tiếp (1 phía) | ≈ $0.12 | ≈ $0.15–0.30 | **≈ $0.3–0.4** |
 | 1-1 online | ≈ $0.16–0.24 | ≈ $0.06–0.25 | **≈ $0.2–0.5** |
+
+Với **Deepgram cloud** (tuyến giao thức mở), họp nhóm online tốn STT ≈ $0.53–0.82/giờ, tổng cộng ≈ $0.7–1.1/giờ.
+
+Khi **tự host**, chi phí chuyển thành chi phí cố định: GPU server và điện. Chi phí theo giờ họp gần như bằng 0. Nếu cả team họp nhiều mỗi tháng thì tự host có thể rẻ hơn cloud, nhưng cần đo bằng số giờ họp thật.
 
 **Phần Claude** (giả định khoảng 9.000 từ và 400 lượt nói mỗi giờ):
 
@@ -406,10 +447,10 @@ Tiếng Việt có thể tốn nhiều token hơn tiếng Anh, nên các con s�
 
 | Giai đoạn | Nội dung | Kết quả |
 |---|---|---|
-| **Spike** (vài ngày) | So Soniox với Deepgram trên cùng các bản ghi, **ưu tiên bản ghi họp Nhật–Việt thật** (khách Nhật 2–4 người qua Zoom/Teams, team Việt trong phòng): độ chính xác tiếng Nhật, tách người nói phía Nhật, cắt câu; chấm thử Haiku và Sonnet cho bản dịch ja→vi; độ trễ, chi phí, đi qua proxy. ScreenCaptureKit audio, WASAPI loopback. | Chốt provider STT và cấu hình mặc định |
-| **P0** | Thu 2 phía (macOS, Windows). Soniox real-time (Deepgram làm phương án thay thế). Lớp 1 + 2 + 4 (phía, diarization của provider, sửa tay). Dịch bằng Claude có cache và tên người nói. Cửa sổ chat nhóm. Phím tắt, tray, `--live-file`. | Dịch live được cả họp nhóm online, lai và trực tiếp |
+| **Spike** (1–2 tuần) | Viết bộ `--live-eval` trước, rồi chạy trên **bản ghi họp Nhật–Việt thật** (khách Nhật 2–4 người qua Zoom/Teams, team Việt trong phòng) với 4 cấu hình STT: Deepgram cloud, Soniox cloud, **WhisperLiveKit tự host** (Whisper large-v3 + Sortformer), **vLLM tự host** (Qwen3-ASR / Voxtral Realtime). Với LLM: Haiku 5.5, Sonnet 5.5 và một model mở (họ Qwen) chạy qua vLLM, chấm ja→vi. Đo độ trễ, chi phí, đi qua proxy. Kèm thử ScreenCaptureKit audio và WASAPI loopback. | Chốt profile mặc định cho cloud; có số liệu thật về khoảng cách giữa cloud và self-hosted |
+| **P0** | Thu 2 phía (macOS, Windows). Hai adapter giao thức mở: Deepgram protocol và OpenAI Realtime; profile endpoint. Lớp 1 + 2 + 4 (phía, speaker của provider, sửa tay). Dịch qua LLM profile (mặc định Claude) có cache và tên người nói. Cửa sổ chat nhóm. Phím tắt, tray, `--live-file`, `--live-eval`. | Dịch live được cả họp nhóm; đổi được giữa cloud và self-hosted bằng cấu hình |
 | **P1** | Lớp 3 (Claude gợi ý tên, gộp, sửa nhãn), người dự và ghi chú, chống tiếng vọng, tóm tắt cuộc họp, overlay phụ đề, export | Biên bản dùng được ngay sau buổi họp |
-| **P2** | Linux, process tap theo ứng dụng, lưu lịch sử, OpenAI-compatible batch, STT và embedding trên máy (chế độ không cần mạng) | Hoàn thiện |
+| **P2** | Linux, process tap theo ứng dụng, lưu lịch sử. **Diarizer riêng** (speaker embedding chạy trên máy hoặc trên server) cho các STT không có speaker. **Bộ self-hosted tham chiếu** (§9). Chế độ không cần mạng cho một người dùng. Adapter Soniox (nếu spike cho thấy đáng). | Tự host toàn bộ |
 
 ## 7. Rủi ro và câu hỏi mở
 
@@ -420,7 +461,8 @@ Tiếng Việt có thể tốn nhiều token hơn tiếng Anh, nên các con s�
 5. **Chi phí STT** cho cuộc họp dài với 2 phía. Cần con số thực từ spike.
 6. **Ghi âm và xin phép**: app chỉ nhắc người dùng; trách nhiệm xin phép thuộc về người dùng.
 7. **Câu hỏi cho chủ dự án**:
-   - (a) Đồng ý chọn **Soniox** làm STT mặc định (Deepgram làm phương án thay thế) không?
+   - (a) Đồng ý hướng "giao thức mở trước" không: tuyến chính là adapter Deepgram protocol cùng OpenAI Realtime, Soniox chỉ là tuỳ chọn? Đổi lại, cloud ban đầu đắt hơn (Deepgram ≈ $0.41/giờ mỗi phía so với Soniox $0.12/giờ).
+   - (d) Self-hosted sẽ chạy ở đâu: **GPU server chung của công ty**, hay **trên máy từng người** (Mac Apple Silicon)? Hai lựa chọn này cần model khác nhau.
    - (b) Gợi ý tên của Claude: mặc định hỏi lại người dùng (an toàn) hay tự áp dụng khi chắc chắn?
    - (c) Có cần lưu lịch sử transcript ngay ở P0 không?
 
@@ -456,3 +498,35 @@ Nguồn đã tham khảo:
 - [NoteMeeting](https://notemeeting.com/en), [Doraverse](https://doraverse.com/usecase/japan-vietnam), [Tactiq](https://tactiq.io/translate/vietnamese-translate), [JotMe](https://www.jotme.io/vi/tool/ai-meeting-notes/vietnamese)
 - [Top AI ghi biên bản tiếng Việt (SEONGON)](https://seongon.com/blog/ai/ai-ghi-bien-ban-cuoc-hop.html), [Lark AI Meeting Note (Vinagroup)](https://vinagroup.com.vn/kien-thuc-lark-suite/ai-meeting-note-lark-suite.html), [Vinalink](https://vinalink.vn/cam-nang-ai/cong-cu-ai-ghi-chu-va-tom-tat-cuoc-hop.html)
 - [Teams Interpreter](https://support.microsoft.com/en-us/topic/c7efe2bb-535d-42ab-a5c4-d2d91619b46d), [Zoom voice translation](https://www.zoom.com/en/blog/voice-translation-zoom/)
+
+## 9. Lộ trình self-hosted (khảo sát 2026-12-19)
+
+Mục tiêu (D5): mọi thành phần chạy được trên hạ tầng của mình, **không đổi code app**, chỉ đổi profile endpoint.
+
+**Bộ tham chiếu** (`deploy/live-server/compose.yaml`, P2): một máy GPU NVIDIA cho cả team, hoặc Mac Apple Silicon cho một người.
+
+| Thành phần | Ứng viên mở | Giao thức app dùng | Ghi chú |
+|---|---|---|---|
+| STT streaming + diarization | **WhisperLiveKit** (Apache-2.0). Backend: faster-whisper / mlx-whisper / Voxtral / Qwen3-ASR (qua vLLM) / Canary… Diarization bằng **Sortformer** (NeMo, hoặc MLX trên Apple Silicon). | Deepgram protocol, hoặc OpenAI Realtime `/v1/realtime` | Chạy được trên CPU, CUDA và Apple Silicon. Sortformer tối đa 4 người. Cần xem kỹ license từng checkpoint (một số checkpoint Sortformer là CC-BY-4.0 hoặc NVIDIA Open Model License). |
+| STT streaming dùng vLLM | **vLLM** `/v1/realtime` với `Voxtral-Mini-4B-Realtime` hoặc `Qwen3-ASR` | OpenAI Realtime (biến thể của vLLM) | Không có diarization trong realtime, nên cần Diarizer riêng (lớp 2b) |
+| Model ASR tiếng Nhật | Qwen3-ASR (1.7B tốt nhất trên bài test hội thoại và thuật ngữ IT tiếng Nhật của Neosophie, 2026; nguồn blog, chưa kiểm chứng độc lập), ReazonSpeech, Parakeet-TDT-0.6B-v3 (rất nhanh), Whisper large-v3 | qua server ở trên | Chưa tìm thấy benchmark cho tiếng Việt, hay cho tiếng Nhật và tiếng Việt nói lẫn: **bắt buộc đo bằng `--live-eval`**. Ứng viên riêng cho tiếng Việt: PhoWhisper (VinAI), Whisper. |
+| Diarization sau buổi họp | pyannote (pipeline Community-1, MIT, model có gating trên Hugging Face), Sortformer | bước batch của Diarizer | Dùng để làm biên bản chính xác hơn |
+| LLM dịch, advisor, tóm tắt | vLLM / SGLang (server), Ollama / LM Studio (máy cá nhân) với model mở mạnh ở cả tiếng Nhật và tiếng Việt (ví dụ họ Qwen) | OpenAI-compatible chat (đã có trong app) | Prefix caching tự động của vLLM tận dụng được ngữ cảnh append-only. Structured output dùng `response_format: json_schema`. Chất lượng ja→vi so với Claude phải được chấm bằng cùng bộ eval. |
+
+**Trên máy một người (Apple Silicon):** có thể chạy WhisperLiveKit với backend mlx cùng Sortformer MLX, và Ollama hoặc LM Studio cho LLM, trên `localhost`. Đây chính là chế độ không cần mạng (P2): vẫn chỉ là một profile endpoint, nên app không cần thêm crate native.
+
+**Các bước chuyển dần:**
+1. Cloud (P0), nhưng đã nói chuyện qua giao thức mở.
+2. LLM tự host trước (đơn giản nhất, app đã hỗ trợ OpenAI-compatible) và so chất lượng với Claude bằng eval.
+3. STT tự host (WhisperLiveKit hoặc vLLM).
+4. Diarizer riêng và diarization lại sau buổi họp.
+5. Gỡ hẳn cloud nếu số đo chấp nhận được.
+
+Mỗi bước đều quay lại được bằng cách đổi profile.
+
+Nguồn đã tham khảo cho phần self-hosted:
+- [WhisperLiveKit](https://github.com/QuentinFuxa/WhisperLiveKit), [vLLM speech-to-text / Realtime API](https://docs.vllm.ai/en/latest/serving/online_serving/speech_to_text/), [speaches](https://github.com/speaches-ai/speaches), [LocalAI Realtime API](https://localai.io/docs/api/openai-realtime/), [openai-speech-server](https://github.com/kcosr/openai-speech-server)
+- [Benchmark ASR tiếng Nhật (Neosophie)](https://neosophie.com/en/blog/20260226-japanese-asr-benchmark), [Benchmark ASR thuật ngữ IT tiếng Nhật (Neosophie)](https://neosophie.com/en/blog/20260414-it-asr-benchmark)
+- [Thư viện diarization 2026 (AssemblyAI)](https://www.assemblyai.com/blog/top-speaker-diarization-libraries-and-apis), [So sánh diarization (Fora Soft)](https://www.forasoft.com/blog/article/speaker-diarization-api-comparison), [FluidAudio](https://github.com/FluidInference/FluidAudio), [sherpa-onnx Sortformer PR](https://github.com/k2-fsa/sherpa-onnx/pull/4119)
+- [Deepgram self-hosted](https://deepgram.com/self-hosted), [Deepgram on-prem docs](https://developers.deepgram.com/docs/self-hosted-deployment-environments), [Speechmatics vs Soniox](https://www.speechmatics.com/how-we-compare/soniox-alternative)
+- [Self-hosted STT 2026 (Pinggy)](https://pinggy.io/blog/best_open_source_self_hosted_speech_to_text_models/)
